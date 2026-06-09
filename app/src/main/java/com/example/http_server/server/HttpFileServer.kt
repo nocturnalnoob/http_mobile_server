@@ -1,0 +1,313 @@
+package com.example.http_server.server
+
+import android.content.res.AssetManager
+import com.example.http_server.util.MimeTypes
+import fi.iki.elonen.NanoHTTPD
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.FileInputStream
+import java.io.InputStream
+
+/**
+ * Lightweight embedded HTTP server (NanoHTTPD) that exposes the device file system over the local
+ * network. It serves a small single-page web UI from app assets, a JSON directory-listing API, and
+ * a raw file endpoint that supports HTTP Range requests so video/audio can be seeked while playing.
+ */
+class HttpFileServer(
+    port: Int,
+    private val rootDir: File,
+    private val assets: AssetManager,
+    private val openSubtitlesProxy: OpenSubtitlesProxy = OpenSubtitlesProxy(logger = ServerState::log),
+) : NanoHTTPD(port) {
+
+    private val canonicalRoot: File = rootDir.canonicalFile
+
+    override fun serve(session: IHTTPSession): Response {
+        val isOpenSubtitles = session.uri.startsWith("/os/")
+        return try {
+            when {
+                session.uri == "/api/list" -> handleList(session)
+                session.uri == "/raw" -> handleRaw(session)
+                session.uri == "/api/info" -> handleInfo()
+                isOpenSubtitles -> handleOpenSubtitles(session)
+                else -> handleStatic(session)
+            }
+        } catch (e: Exception) {
+            ServerState.log("Error: ${e.message}")
+            val response = errorResponse(Response.Status.INTERNAL_ERROR, "Internal error: ${e.message}")
+            // CORS must be present even on failures for /os/* so the TV app can read the error.
+            if (isOpenSubtitles) addCors(response) else response
+        }
+    }
+
+    // region: directory listing API
+
+    private fun handleList(session: IHTTPSession): Response {
+        val relPath = session.parameters["path"]?.firstOrNull().orEmpty()
+        val target = resolveSafe(relPath)
+            ?: return errorResponse(Response.Status.FORBIDDEN, "Access denied")
+
+        if (!target.exists()) {
+            return errorResponse(Response.Status.NOT_FOUND, "Not found")
+        }
+        if (!target.isDirectory) {
+            return errorResponse(Response.Status.BAD_REQUEST, "Not a directory")
+        }
+
+        ServerState.log("Browse: /${relPathOf(target)}")
+
+        val entries = JSONArray()
+        val children = target.listFiles()
+            ?.filter { it.canRead() && !it.isHidden }
+            ?.sortedWith(compareByDescending<File> { it.isDirectory }.thenBy { it.name.lowercase() })
+            ?: emptyList()
+
+        for (child in children) {
+            val entry = JSONObject().apply {
+                put("name", child.name)
+                put("path", relPathOf(child))
+                put("isDir", child.isDirectory)
+                put("size", if (child.isDirectory) 0L else child.length())
+                put("modified", child.lastModified())
+                if (!child.isDirectory) {
+                    put("mime", MimeTypes.forName(child.name))
+                    put("kind", MimeTypes.category(child.name))
+                }
+            }
+            entries.put(entry)
+        }
+
+        val payload = JSONObject().apply {
+            put("path", relPathOf(target))
+            put("name", if (target == canonicalRoot) "Home" else target.name)
+            put("isRoot", target == canonicalRoot)
+            put("entries", entries)
+        }
+
+        return jsonResponse(payload.toString())
+    }
+
+    private fun handleInfo(): Response {
+        val payload = JSONObject().apply {
+            put("name", "Android File Server")
+            put("root", canonicalRoot.absolutePath)
+        }
+        return jsonResponse(payload.toString())
+    }
+
+    // endregion
+
+    // region: OpenSubtitles proxy
+
+    /**
+     * Proxies OpenSubtitles API calls so the API key stays server-side and the mandatory
+     * User-Agent header is always sent (the Tizen/Samsung TV app gets 403-blocked otherwise).
+     * Every response, including errors and the OPTIONS preflight, carries permissive CORS headers.
+     */
+    private fun handleOpenSubtitles(session: IHTTPSession): Response {
+        if (session.method == Method.OPTIONS) {
+            return addCors(newFixedLengthResponse(Response.Status.OK, "text/plain", ""))
+        }
+        return when (session.uri) {
+            "/os/search" -> addCors(handleOsSearch(session))
+            "/os/download" -> addCors(handleOsDownload(session))
+            else -> addCors(errorResponse(Response.Status.NOT_FOUND, "Unknown OpenSubtitles route"))
+        }
+    }
+
+    private fun handleOsSearch(session: IHTTPSession): Response {
+        val query = session.parameters["query"]?.firstOrNull().orEmpty()
+        val languages = session.parameters["languages"]?.firstOrNull().orEmpty()
+        return openSubtitlesProxy.search(query, languages).toNanoResponse()
+    }
+
+    private fun handleOsDownload(session: IHTTPSession): Response {
+        val fileIdRaw = session.parameters["file_id"]?.firstOrNull().orEmpty()
+        return openSubtitlesProxy.download(fileIdRaw).toNanoResponse()
+    }
+
+    private fun statusOf(httpCode: Int): Response.IStatus {
+        Response.Status.values().firstOrNull { it.requestStatus == httpCode }?.let { return it }
+        return object : Response.IStatus {
+            override fun getDescription(): String = "$httpCode Status"
+            override fun getRequestStatus(): Int = httpCode
+        }
+    }
+
+    private fun addCors(response: Response): Response {
+        response.addHeader("Access-Control-Allow-Origin", "*")
+        response.addHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+        response.addHeader("Access-Control-Allow-Headers", "*")
+        return response
+    }
+
+    private fun ProxyHttpResponse.toNanoResponse(): Response =
+        newFixedLengthResponse(statusOf(statusCode), contentType, body)
+
+    // endregion
+
+    // region: raw file streaming with HTTP Range support
+
+    private fun handleRaw(session: IHTTPSession): Response {
+        val relPath = session.parameters["path"]?.firstOrNull().orEmpty()
+        val file = resolveSafe(relPath)
+            ?: return errorResponse(Response.Status.FORBIDDEN, "Access denied")
+
+        if (!file.exists() || file.isDirectory || !file.canRead()) {
+            return errorResponse(Response.Status.NOT_FOUND, "File not found")
+        }
+
+        val mime = MimeTypes.forName(file.name)
+        val fileLength = file.length()
+        val rangeHeader = session.headers["range"]
+
+        // Optional explicit download via ?download=1
+        val asAttachment = session.parameters["download"]?.firstOrNull() == "1"
+
+        if (rangeHeader == null || !rangeHeader.startsWith("bytes=")) {
+            ServerState.log("Stream: ${file.name}")
+            val response = newFixedLengthResponse(
+                Response.Status.OK, mime, FileInputStream(file), fileLength,
+            )
+            response.addHeader("Accept-Ranges", "bytes")
+            if (asAttachment) {
+                response.addHeader("Content-Disposition", "attachment; filename=\"${file.name}\"")
+            }
+            return response
+        }
+
+        // Parse "bytes=start-end"
+        val spec = rangeHeader.substring("bytes=".length).trim()
+        val dashIndex = spec.indexOf('-')
+        val startStr = if (dashIndex >= 0) spec.substring(0, dashIndex) else spec
+        val endStr = if (dashIndex >= 0) spec.substring(dashIndex + 1) else ""
+
+        var start = startStr.toLongOrNull() ?: 0L
+        var end = endStr.toLongOrNull() ?: (fileLength - 1)
+
+        if (start < 0) start = 0
+        if (end > fileLength - 1) end = fileLength - 1
+
+        if (start > end || start >= fileLength) {
+            val response = newFixedLengthResponse(
+                Response.Status.RANGE_NOT_SATISFIABLE, "text/plain", "",
+            )
+            response.addHeader("Content-Range", "bytes */$fileLength")
+            return response
+        }
+
+        val contentLength = end - start + 1
+        ServerState.log("Stream (range): ${file.name} [$start-$end]")
+
+        val stream = boundedStream(file, start, contentLength)
+        val response = newFixedLengthResponse(
+            Response.Status.PARTIAL_CONTENT, mime, stream, contentLength,
+        )
+        response.addHeader("Accept-Ranges", "bytes")
+        response.addHeader("Content-Range", "bytes $start-$end/$fileLength")
+        if (asAttachment) {
+            response.addHeader("Content-Disposition", "attachment; filename=\"${file.name}\"")
+        }
+        return response
+    }
+
+    /** Returns a stream positioned at [start] that yields at most [length] bytes. */
+    private fun boundedStream(file: File, start: Long, length: Long): InputStream {
+        val raw = FileInputStream(file)
+        var skipped = 0L
+        while (skipped < start) {
+            val s = raw.skip(start - skipped)
+            if (s <= 0) break
+            skipped += s
+        }
+        return object : InputStream() {
+            private var remaining = length
+
+            override fun read(): Int {
+                if (remaining <= 0) return -1
+                val b = raw.read()
+                if (b != -1) remaining--
+                return b
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (remaining <= 0) return -1
+                val toRead = minOf(len.toLong(), remaining).toInt()
+                val read = raw.read(b, off, toRead)
+                if (read > 0) remaining -= read
+                return read
+            }
+
+            override fun close() = raw.close()
+        }
+    }
+
+    // endregion
+
+    // region: static SPA assets
+
+    private fun handleStatic(session: IHTTPSession): Response {
+        val path = session.uri.trimStart('/').ifEmpty { "index.html" }
+        // Block traversal in asset path.
+        if (path.contains("..")) {
+            return errorResponse(Response.Status.FORBIDDEN, "Access denied")
+        }
+        val assetPath = "web/$path"
+        return try {
+            val stream = assets.open(assetPath)
+            val mime = MimeTypes.forName(path)
+            newChunkedResponse(Response.Status.OK, mime, stream)
+        } catch (e: Exception) {
+            // Fallback to index.html so the SPA can handle unknown client-side routes.
+            try {
+                val stream = assets.open("web/index.html")
+                newChunkedResponse(Response.Status.OK, "text/html; charset=utf-8", stream)
+            } catch (e2: Exception) {
+                errorResponse(Response.Status.NOT_FOUND, "Not found")
+            }
+        }
+    }
+
+    // endregion
+
+    // region: helpers
+
+    /** Resolves a request-relative path against the root, rejecting anything outside the root. */
+    private fun resolveSafe(relPath: String): File? {
+        val cleaned = relPath.trim().trimStart('/')
+        val candidate = if (cleaned.isEmpty()) canonicalRoot else File(canonicalRoot, cleaned)
+        val canonical = candidate.canonicalFile
+        return if (canonical == canonicalRoot || canonical.path.startsWith(canonicalRoot.path + File.separator)) {
+            canonical
+        } else {
+            null
+        }
+    }
+
+    private fun relPathOf(file: File): String {
+        val rootPath = canonicalRoot.path
+        val filePath = file.canonicalFile.path
+        return when {
+            filePath == rootPath -> ""
+            filePath.startsWith(rootPath + File.separator) ->
+                filePath.substring(rootPath.length + 1)
+            else -> ""
+        }
+    }
+
+    private fun jsonResponse(body: String): Response {
+        val response = newFixedLengthResponse(
+            Response.Status.OK, "application/json; charset=utf-8", body,
+        )
+        response.addHeader("Cache-Control", "no-store")
+        return response
+    }
+
+    private fun errorResponse(status: Response.Status, message: String): Response {
+        val body = JSONObject().put("error", message).toString()
+        return newFixedLengthResponse(status, "application/json; charset=utf-8", body)
+    }
+
+    // endregion
+}
