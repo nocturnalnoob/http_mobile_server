@@ -73,14 +73,19 @@ class OpenSubtitlesProxy(
         }
 
         return runCatching {
+            // Query params MUST be in alphabetical order: the API 301-redirects to
+            // its canonical URL otherwise, and some HTTP clients drop the Api-Key
+            // header when following the redirect, which turns into a 403.
             val url = buildString {
                 append(OS_BASE)
-                append("/subtitles?query=")
-                append(URLEncoder.encode(query, "UTF-8"))
+                append("/subtitles?")
                 if (languages.isNotBlank()) {
-                    append("&languages=")
+                    append("languages=")
                     append(URLEncoder.encode(languages, "UTF-8"))
+                    append("&")
                 }
+                append("query=")
+                append(URLEncoder.encode(query, "UTF-8"))
             }
 
             logger("OpenSubtitles search: $query")

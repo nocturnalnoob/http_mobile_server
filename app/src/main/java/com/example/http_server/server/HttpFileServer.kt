@@ -30,6 +30,7 @@ class HttpFileServer(
                 session.uri == "/api/list" -> handleList(session)
                 session.uri == "/raw" -> handleRaw(session)
                 session.uri == "/api/info" -> handleInfo()
+                session.uri == "/ping" -> handlePing()
                 isOpenSubtitles -> handleOpenSubtitles(session)
                 else -> handleStatic(session)
             }
@@ -94,6 +95,19 @@ class HttpFileServer(
             put("root", canonicalRoot.absolutePath)
         }
         return jsonResponse(payload.toString())
+    }
+
+    /**
+     * Capability probe for the StreamDeck TV app. ffmpeg=false tells the TV this
+     * server cannot convert audio itself (use the Termux companion for that).
+     */
+    private fun handlePing(): Response {
+        val payload = JSONObject().apply {
+            put("ok", true)
+            put("name", "Android File Server")
+            put("ffmpeg", false)
+        }
+        return addCors(jsonResponse(payload.toString()))
     }
 
     // endregion

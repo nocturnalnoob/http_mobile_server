@@ -24,7 +24,7 @@ class OpenSubtitlesProxyTest {
         val call = client.calls.single()
         assertEquals("GET", call.method)
         assertEquals(
-            "https://api.opensubtitles.com/api/v1/subtitles?query=my+movie&languages=en%2Chi",
+            "https://api.opensubtitles.com/api/v1/subtitles?languages=en%2Chi&query=my+movie",
             call.url,
         )
         assertEquals("W5KBCcJTJ4pg4nW8qzgiszqYtQrNHbuI", call.headers["Api-Key"])
