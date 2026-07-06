@@ -160,10 +160,10 @@ function startHlsFix(input, t, cb) {
     args.push('-i', input,
         '-map', '0:v:0?', '-map', '0:a:0?',
         '-c:v', 'copy', '-c:a', 'aac', '-b:a', '384k', '-ac', '6', '-sn',
-        // start timestamps at 0 (no MPEG-TS 1.4s initial-PTS offset, no negative
-        // PTS) so the player's currentTime maps straight to content time and
-        // subtitles stay in sync
-        '-avoid_negative_ts', 'make_zero', '-muxdelay', '0', '-muxpreload', '0',
+        // -copyts keeps segment PTS = true content time (so a seek to 40:00
+        // reports 40:00, not 0), and -muxdelay/-muxpreload 0 drops the MPEG-TS
+        // 1.4s initial offset - together they keep subtitles aligned
+        '-copyts', '-muxdelay', '0', '-muxpreload', '0',
         '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0',
         '-hls_segment_filename', path.join(hls.dir, 'seg%05d.ts'),
         playlist);
@@ -234,8 +234,8 @@ function handleFix(req, res, q) {
         '-map', '0:v:0?', '-map', '0:a:0?',
         '-c:v', 'copy');
     args = args.concat(acodec, ['-ac', '6', '-sn']);
-    // keep timestamps starting at 0 so subtitle timing stays aligned
-    args = args.concat(['-avoid_negative_ts', 'make_zero', '-muxdelay', '0', '-muxpreload', '0']);
+    // preserve true content timestamps (seek-accurate subtitle sync)
+    args = args.concat(['-copyts', '-muxdelay', '0', '-muxpreload', '0']);
     // fragmented MP4 streams without a known length and plays on AVPlay + browsers
     // (delay_moov: AC3 codec params are only known after the first packets)
     if (q.fmt === 'mkv') {

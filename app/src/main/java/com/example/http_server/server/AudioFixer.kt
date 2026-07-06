@@ -42,9 +42,10 @@ class AudioFixer(private val context: Context, private val logger: (String) -> U
             "-c:v", "copy",
             "-c:a", "aac", "-b:a", "384k", "-ac", "6",
             "-sn",
-            // start output timestamps at 0 (drop the MPEG-TS 1.4s initial-PTS
-            // offset and any negative PTS) so subtitles stay in sync with video
-            "-avoid_negative_ts", "make_zero", "-muxdelay", "0", "-muxpreload", "0",
+            // -copyts preserves true content timestamps so a seek to 40:00
+            // reports 40:00 (seek-accurate subtitles); -muxdelay/-muxpreload 0
+            // drops the MPEG-TS 1.4s initial-PTS offset
+            "-copyts", "-muxdelay", "0", "-muxpreload", "0",
         )
         return args
     }
