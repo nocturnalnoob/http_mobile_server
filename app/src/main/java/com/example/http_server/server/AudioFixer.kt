@@ -52,6 +52,11 @@ class AudioFixer(private val context: Context, private val logger: (String) -> U
                 lines.forEach { logger("ffmpeg: $it") }
             }
         }.apply { isDaemon = true }.start()
+        Thread {
+            val code = try { process.waitFor() } catch (e: InterruptedException) { -1 }
+            // 128+n means killed by signal n (e.g. 159 = SIGSYS/seccomp)
+            logger("ffmpeg exited with code $code")
+        }.apply { isDaemon = true }.start()
     }
 
     /**
