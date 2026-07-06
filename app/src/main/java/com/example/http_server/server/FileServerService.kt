@@ -25,6 +25,7 @@ import java.io.File
 class FileServerService : Service() {
 
     private var server: HttpFileServer? = null
+    private var audioFixer: AudioFixer? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -57,7 +58,9 @@ class FileServerService : Service() {
         }
 
         try {
-            val httpServer = HttpFileServer(port, root, assets)
+            val fixer = AudioFixer(this, ServerState::log)
+            audioFixer = fixer
+            val httpServer = HttpFileServer(port, root, assets, audioFixer = fixer)
             httpServer.start(NanoTimeout, false)
             server = httpServer
 
@@ -76,6 +79,8 @@ class FileServerService : Service() {
     private fun stopServer() {
         server?.stop()
         server = null
+        audioFixer?.stopHls()
+        audioFixer = null
         releaseWifiLock()
         ServerState.setStopped()
         ServerState.log("Server stopped")

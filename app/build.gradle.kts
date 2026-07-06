@@ -15,10 +15,22 @@ android {
         applicationId = "com.example.http_server"
         minSdk = 24
         targetSdk = 36
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // the bundled static ffmpeg (libffmpeg.so) is arm64-only
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    packaging {
+        jniLibs {
+            // extract libffmpeg.so to nativeLibraryDir so it can be executed
+            useLegacyPackaging = true
+        }
     }
 
     buildTypes {

@@ -19,6 +19,7 @@ class HttpFileServer(
     private val rootDir: File,
     private val assets: AssetManager,
     private val openSubtitlesProxy: OpenSubtitlesProxy = OpenSubtitlesProxy(logger = ServerState::log),
+    private val audioFixer: AudioFixer? = null,
 ) : NanoHTTPD(port) {
 
     private val canonicalRoot: File = rootDir.canonicalFile
@@ -31,6 +32,8 @@ class HttpFileServer(
                 session.uri == "/raw" -> handleRaw(session)
                 session.uri == "/api/info" -> handleInfo()
                 session.uri == "/ping" -> handlePing()
+                session.uri == "/fix" -> handleFix(session)
+                session.uri.startsWith("/fixhls/") -> handleFixHls(session)
                 isOpenSubtitles -> handleOpenSubtitles(session)
                 else -> handleStatic(session)
             }
@@ -98,16 +101,80 @@ class HttpFileServer(
     }
 
     /**
-     * Capability probe for the StreamDeck TV app. ffmpeg=false tells the TV this
-     * server cannot convert audio itself (use the Termux companion for that).
+     * Capability probe for the StreamDeck TV app. ffmpeg=true advertises that
+     * this server can convert unsupported audio tracks itself via /fix.
      */
     private fun handlePing(): Response {
         val payload = JSONObject().apply {
             put("ok", true)
             put("name", "Android File Server")
-            put("ffmpeg", false)
+            put("ffmpeg", audioFixer?.available == true)
         }
         return addCors(jsonResponse(payload.toString()))
+    }
+
+    /**
+     * Streams a video with its audio converted to AAC (video copied) using the
+     * bundled ffmpeg. Accepts `path=<rel>` or `src=<url>`; same-device /raw
+     * urls are mapped back to the local file so ffmpeg reads from disk.
+     */
+    private fun handleFix(session: IHTTPSession): Response {
+        val fixer = audioFixer
+        if (fixer == null || !fixer.available) {
+            return addCors(errorResponse(Response.Status.INTERNAL_ERROR, "ffmpeg is not available"))
+        }
+        val t = session.parameters["t"]?.firstOrNull()?.toDoubleOrNull() ?: 0.0
+        val pathParam = session.parameters["path"]?.firstOrNull()
+        val src = session.parameters["src"]?.firstOrNull()
+
+        val input: String = when {
+            !pathParam.isNullOrBlank() -> resolveSafe(pathParam)?.absolutePath
+            !src.isNullOrBlank() -> {
+                val rel = Regex("""/raw\?path=([^&]+)""").find(src)?.let {
+                    java.net.URLDecoder.decode(it.groupValues[1], "UTF-8")
+                }
+                val local = rel?.let { resolveSafe(it) }
+                when {
+                    local != null && local.exists() -> local.absolutePath
+                    src.startsWith("http://") || src.startsWith("https://") -> src
+                    else -> null
+                }
+            }
+            else -> null
+        } ?: return addCors(errorResponse(Response.Status.BAD_REQUEST, "need path= or src="))
+
+        ServerState.log("AudioFix: ${File(input).name} @ ${t.toInt()}s")
+
+        // Samsung AVPlay cannot open an endless chunked MP4; it gets a live
+        // HLS playlist instead. Browsers keep the fragmented-MP4 pipe.
+        if (session.parameters["fmt"]?.firstOrNull() == "hls") {
+            if (!fixer.startHls(input, t)) {
+                return addCors(errorResponse(Response.Status.INTERNAL_ERROR, "audio conversion failed to start"))
+            }
+            return addCors(jsonResponse(JSONObject().put("playlist", "/fixhls/index.m3u8").toString()))
+        }
+        val response = newChunkedResponse(Response.Status.OK, "video/mp4", fixer.stream(input, t))
+        return addCors(response)
+    }
+
+    /** Serves the live HLS playlist/segments produced by the audio fixer. */
+    private fun handleFixHls(session: IHTTPSession): Response {
+        val fixer = audioFixer
+            ?: return addCors(errorResponse(Response.Status.NOT_FOUND, "no conversion session"))
+        val name = session.uri.removePrefix("/fixhls/")
+        if (name.isBlank() || name.contains("..") || name.contains('/')) {
+            return addCors(errorResponse(Response.Status.FORBIDDEN, "Access denied"))
+        }
+        val file = File(fixer.hlsDir, name)
+        if (!file.exists() || !file.isFile) {
+            return addCors(errorResponse(Response.Status.NOT_FOUND, "not found"))
+        }
+        val mime = if (name.endsWith(".m3u8")) "application/vnd.apple.mpegurl" else "video/mp2t"
+        val response = newFixedLengthResponse(
+            Response.Status.OK, mime, FileInputStream(file), file.length(),
+        )
+        response.addHeader("Cache-Control", "no-store")
+        return addCors(response)
     }
 
     // endregion

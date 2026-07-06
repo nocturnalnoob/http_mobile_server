@@ -144,7 +144,58 @@ function handleRaw(req, res, q) {
     });
 }
 
-// /fix: remux with audio converted to AC3. Accepts src=<url> (same-origin
+// ---- live HLS session for AVPlay (it cannot open endless chunked MP4) ----
+var hls = { proc: null, dir: path.join(require('os').tmpdir(), 'sd-fix-hls') };
+
+function startHlsFix(input, t, cb) {
+    if (hls.proc) { try { hls.proc.kill('SIGKILL'); } catch (e) {} hls.proc = null; }
+    try {
+        fs.rmSync(hls.dir, { recursive: true, force: true });
+        fs.mkdirSync(hls.dir, { recursive: true });
+    } catch (e) { return cb(new Error('cannot prepare hls dir: ' + e.message)); }
+
+    var playlist = path.join(hls.dir, 'index.m3u8');
+    var args = ['-hide_banner', '-loglevel', 'error', '-nostdin'];
+    if (t > 0.5) args.push('-ss', String(t));
+    args.push('-i', input,
+        '-map', '0:v:0?', '-map', '0:a:0?',
+        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '384k', '-ac', '6', '-sn',
+        '-f', 'hls', '-hls_time', '4', '-hls_list_size', '0',
+        '-hls_segment_filename', path.join(hls.dir, 'seg%05d.ts'),
+        playlist);
+    console.log('[fix-hls] t=' + t + ' ' + input);
+    var ff = spawn('ffmpeg', args);
+    hls.proc = ff;
+    ff.stderr.on('data', function (d) { console.error('[ffmpeg] ' + String(d).trim()); });
+
+    var deadline = Date.now() + 15000;
+    (function poll() {
+        fs.readFile(playlist, 'utf8', function (err, text) {
+            if (!err && text.indexOf('#EXTINF') !== -1) return cb(null);
+            if (ff.exitCode !== null) return cb(new Error('ffmpeg exited early'));
+            if (Date.now() > deadline) return cb(new Error('timed out preparing stream'));
+            setTimeout(poll, 250);
+        });
+    })();
+}
+
+function handleFixHls(req, res, name) {
+    if (!name || name.indexOf('..') !== -1 || name.indexOf('/') !== -1) {
+        return sendJson(res, 403, { error: 'denied' });
+    }
+    var f = path.join(hls.dir, name);
+    fs.stat(f, function (err, st) {
+        if (err || !st.isFile()) return sendJson(res, 404, { error: 'not found' });
+        res.writeHead(200, cors({
+            'Content-Type': /\.m3u8$/.test(name) ? 'application/vnd.apple.mpegurl' : 'video/mp2t',
+            'Content-Length': st.size,
+            'Cache-Control': 'no-store'
+        }));
+        fs.createReadStream(f).pipe(res);
+    });
+}
+
+// /fix: remux with audio converted to AAC. Accepts src=<url> (same-origin
 // /raw urls are mapped back to the local file) or path=<rel>.
 function handleFix(req, res, q) {
     if (!hasFfmpeg) return sendJson(res, 500, { error: 'ffmpeg is not installed on the server' });
@@ -163,6 +214,13 @@ function handleFix(req, res, q) {
     }
     if (!input) return sendJson(res, 400, { error: 'need path= or src=' });
     var t = Math.max(0, parseFloat(q.t) || 0);
+
+    if (q.fmt === 'hls') {
+        return startHlsFix(input, t, function (err) {
+            if (err) return sendJson(res, 500, { error: err.message });
+            sendJson(res, 200, { playlist: '/fixhls/index.m3u8' });
+        });
+    }
 
     // AAC 5.1 decodes on every Samsung TV and in browsers; ac3 available via &codec=ac3
     var acodec = q.codec === 'ac3' ? ['-c:a', 'ac3', '-b:a', '448k'] : ['-c:a', 'aac', '-b:a', '384k'];
@@ -246,6 +304,7 @@ var server = http.createServer(function (req, res) {
     if (p === '/api/list') return handleList(res, q);
     if (p === '/raw') return handleRaw(req, res, q);
     if (p === '/fix') return handleFix(req, res, q);
+    if (p.indexOf('/fixhls/') === 0) return handleFixHls(req, res, p.slice('/fixhls/'.length));
     if (p === '/os/search') {
         // params in alphabetical order - the API 301s otherwise
         var sp = '/subtitles?languages=' + encodeURIComponent(q.languages || 'en') +
