@@ -1,34 +1,65 @@
 package com.example.http_server.server
 
-import android.content.Context
 import java.io.File
 import java.io.InputStream
 
 /**
- * Converts a video's audio track to AAC on the fly using the static ffmpeg
- * binary bundled as a jniLib (`libffmpeg.so`). Samsung TVs cannot decode
- * DTS/TrueHD/FLAC/Opus, so the StreamDeck TV app requests `/fix` and plays the
- * converted stream instead. Video is stream-copied, so even a phone CPU keeps
- * up in real time.
+ * Converts a video's audio track on the fly with the ffmpeg binary bundled as a
+ * jniLib (`libffmpeg.so`). Samsung TVs cannot decode DTS/TrueHD/FLAC/Opus, so
+ * the StreamDeck TV app plays a converted stream instead. Video is copied.
  *
- * Two output modes:
- *  - fragmented MP4 on stdout (browsers, progressive players)
- *  - live HLS playlist + segments in a temp dir (Samsung AVPlay cannot open
- *    an endless chunked MP4, but plays a growing HLS playlist natively)
+ * Three outputs:
+ *  - [open]: a complete, seekable HLS video for files on this phone (the TV app)
+ *  - [startHls]: a growing HLS playlist, for films on another server
+ *  - [stream]: fragmented MP4 on stdout (browsers)
  */
-class AudioFixer(private val context: Context, private val logger: (String) -> Unit = {}) {
-
-    private val binary: File = File(context.applicationInfo.nativeLibraryDir, "libffmpeg.so")
-
+class AudioFixer(
+    private val binary: File,
+    cacheDir: File,
+    private val logger: (String) -> Unit = {},
+) {
     /** Directory of the single active HLS session (one TV, one stream). */
-    val hlsDir: File = File(context.cacheDir, "audiofix-hls")
+    val hlsDir: File = File(cacheDir, "audiofix-hls")
+    private val vodDir: File = File(cacheDir, "audiofix-vod")
+
+    /** The film being converted. [id] is part of its address, so it is never confused with an earlier one. */
+    class Open(val id: String, val key: String, val index: MediaIndex, val session: HlsSession)
+
+    @Volatile var current: Open? = null
+        private set
+    private var indexed: Pair<String, MediaIndex>? = null
+
+    private fun key(file: File) = "${file.path}|${file.length()}|${file.lastModified()}"
+
+    /** Duration, audio tracks and keyframes of [file]; remembered for the film in use. */
+    @Synchronized
+    fun index(file: File): MediaIndex? {
+        indexed?.let { if (it.first == key(file)) return it.second }
+        return MediaIndex.read(file, binary)?.also { indexed = key(file) to it }
+    }
+
+    /** Starts converting [file], or carries on with it if it is already open. */
+    @Synchronized
+    fun open(file: File, track: Int, startSeconds: Double): Open? {
+        val index = index(file) ?: return null
+        if (index.audio.isEmpty()) return null
+        val key = key(file) + "|$track"
+        val open = current?.takeIf { it.key == key } ?: run {
+            stopHls()
+            val id = java.lang.Long.toString(System.currentTimeMillis(), 36)
+            Open(id, key, index, HlsSession(binary, file, index, track, File(vodDir, id), logger))
+                .also { current = it }
+        }
+        open.session.prepare(startSeconds)
+        return open
+    }
 
     private var hlsProcess: Process? = null
 
     val available: Boolean
         get() = binary.canExecute()
 
-    private fun baseArgs(input: String, startSeconds: Double): MutableList<String> {
+    private fun baseArgs(input: String, startSeconds: Double, codec: List<String>): MutableList<String> {
         val args = mutableListOf(
             binary.absolutePath,
             "-hide_banner", "-loglevel", "error", "-nostdin",
@@ -39,9 +70,11 @@ class AudioFixer(private val context: Context, private val logger: (String) -> U
         args += listOf(
             "-i", input,
             "-map", "0:v:0?", "-map", "0:a:0?",
-            "-c:v", "copy",
-            "-c:a", "aac", "-b:a", "384k", "-ac", "6",
-            "-sn",
+            "-c:v", "copy", "-c:a",
+        )
+        args += codec
+        args += listOf(
+            "-ac", "6", "-sn",
             // -copyts preserves true content timestamps so a seek to 40:00
             // reports 40:00 (seek-accurate subtitles); -muxdelay/-muxpreload 0
             // drops the MPEG-TS 1.4s initial-PTS offset
@@ -68,7 +101,7 @@ class AudioFixer(private val context: Context, private val logger: (String) -> U
      * Closing the returned stream kills the ffmpeg process.
      */
     fun stream(input: String, startSeconds: Double): InputStream {
-        val args = baseArgs(input, startSeconds)
+        val args = baseArgs(input, startSeconds, listOf("aac", "-b:a", "384k"))   // browsers lack AC-3
         args += listOf(
             "-movflags", "frag_keyframe+empty_moov+default_base_moof+delay_moov",
             "-f", "mp4", "pipe:1",
@@ -103,7 +136,7 @@ class AudioFixer(private val context: Context, private val logger: (String) -> U
         hlsDir.listFiles()?.forEach { it.delete() }
 
         val playlist = File(hlsDir, "index.m3u8")
-        val args = baseArgs(input, startSeconds)
+        val args = baseArgs(input, startSeconds, listOf("ac3", "-b:a", "640k"))
         args += listOf(
             "-f", "hls",
             "-hls_time", "4",
@@ -138,5 +171,8 @@ class AudioFixer(private val context: Context, private val logger: (String) -> U
     fun stopHls() {
         hlsProcess?.destroyForcibly()
         hlsProcess = null
+        current?.session?.close()
+        current = null
+        vodDir.deleteRecursively()
     }
 }

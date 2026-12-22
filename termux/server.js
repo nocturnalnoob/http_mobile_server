@@ -159,7 +159,8 @@ function startHlsFix(input, t, cb) {
     if (t > 0.5) args.push('-ss', String(t));
     args.push('-i', input,
         '-map', '0:v:0?', '-map', '0:a:0?',
-        '-c:v', 'copy', '-c:a', 'aac', '-b:a', '384k', '-ac', '6', '-sn',
+        // AC-3 is far cheaper to encode than 5.1 AAC, and every TV plays it
+        '-c:v', 'copy', '-c:a', 'ac3', '-b:a', '640k', '-ac', '6', '-sn',
         // -copyts keeps segment PTS = true content time (so a seek to 40:00
         // reports 40:00, not 0), and -muxdelay/-muxpreload 0 drops the MPEG-TS
         // 1.4s initial offset - together they keep subtitles aligned

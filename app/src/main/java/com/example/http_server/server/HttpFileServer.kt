@@ -20,18 +20,22 @@ class HttpFileServer(
     private val assets: AssetManager,
     private val openSubtitlesProxy: OpenSubtitlesProxy = OpenSubtitlesProxy(logger = ServerState::log),
     private val audioFixer: AudioFixer? = null,
+    private val thumbnailer: ThumbnailMaker? = null,
+    private val onRequest: () -> Unit = {},
 ) : NanoHTTPD(port) {
 
     private val canonicalRoot: File = rootDir.canonicalFile
 
     override fun serve(session: IHTTPSession): Response {
         val isOpenSubtitles = session.uri.startsWith("/os/")
+        onRequest()
         return try {
             when {
                 session.uri == "/api/list" -> handleList(session)
                 session.uri == "/raw" -> handleRaw(session)
                 session.uri == "/api/info" -> handleInfo()
                 session.uri == "/ping" -> handlePing()
+                session.uri == "/thumb" -> handleThumb(session)
                 session.uri == "/fix" -> handleFix(session)
                 session.uri.startsWith("/fixhls/") -> handleFixHls(session)
                 isOpenSubtitles -> handleOpenSubtitles(session)
@@ -109,8 +113,33 @@ class HttpFileServer(
             put("ok", true)
             put("name", "Android File Server")
             put("ffmpeg", audioFixer?.available == true)
+            put("thumbs", thumbnailer != null)
+            put("vod", audioFixer?.available == true)
         }
         return addCors(jsonResponse(payload.toString()))
+    }
+
+    /**
+     * JPEG preview frame for a video (`/thumb?path=<rel>&w=480`) - the TV app
+     * uses it as card artwork. Cached on disk, so repeat requests are instant.
+     */
+    private fun handleThumb(session: IHTTPSession): Response {
+        val maker = thumbnailer
+            ?: return addCors(errorResponse(Response.Status.NOT_FOUND, "thumbnails disabled"))
+        val relPath = session.parameters["path"]?.firstOrNull().orEmpty()
+        val file = resolveSafe(relPath)
+            ?: return addCors(errorResponse(Response.Status.FORBIDDEN, "Access denied"))
+        if (!file.isFile || MimeTypes.category(file.name) != "video") {
+            return addCors(errorResponse(Response.Status.NOT_FOUND, "Not a video"))
+        }
+        val width = session.parameters["w"]?.firstOrNull()?.toIntOrNull() ?: 480
+        val jpg = maker.thumbnail(file, width)
+            ?: return addCors(errorResponse(Response.Status.NOT_FOUND, "No frame"))
+        val response = newFixedLengthResponse(
+            Response.Status.OK, "image/jpeg", FileInputStream(jpg), jpg.length(),
+        )
+        response.addHeader("Cache-Control", "max-age=604800")
+        return addCors(response)
     }
 
     /**
@@ -143,6 +172,9 @@ class HttpFileServer(
             else -> null
         } ?: return addCors(errorResponse(Response.Status.BAD_REQUEST, "need path= or src="))
 
+        if (session.parameters["vod"]?.firstOrNull() == "1" && File(input).isFile) {
+            return addCors(handleVod(session, fixer, File(input), t))
+        }
         ServerState.log("AudioFix: ${File(input).name} @ ${t.toInt()}s")
 
         // Samsung AVPlay cannot open an endless chunked MP4; it gets a live
@@ -157,11 +189,52 @@ class HttpFileServer(
         return addCors(response)
     }
 
+    /**
+     * `vod=1`: a complete, seekable version of a film on this phone. With
+     * `auto=1` the film is only converted if the TV needs it; otherwise the
+     * answer is `{"direct":true}` and the TV plays the original.
+     */
+    private fun handleVod(session: IHTTPSession, fixer: AudioFixer, file: File, t: Double): Response {
+        val index = fixer.index(file)
+            ?: return errorResponse(Response.Status.INTERNAL_ERROR, "cannot read this video")
+        val track = session.parameters["a"]?.firstOrNull()?.toIntOrNull()?.takeIf { it in index.audio.indices }
+            ?: index.mainTrack
+        if (session.parameters["auto"]?.firstOrNull() == "1" && !index.needsConversion) {
+            return jsonResponse(JSONObject().put("direct", true).toString())
+        }
+        // without a keyframe index the film cannot be cut at known times
+        if (index.keyframes.size < 2) return jsonResponse(JSONObject().put("live", true).put("duration", index.duration).toString())
+        val open = fixer.open(file, track, t)
+            ?: return errorResponse(Response.Status.INTERNAL_ERROR, "no audio to convert")
+        val tracks = JSONArray()
+        index.audio.forEach {
+            tracks.put(JSONObject().put("codec", it.codec).put("language", it.language).put("channels", it.channels))
+        }
+        return jsonResponse(
+            JSONObject().put("playlist", "/fixhls/${open.id}/index.m3u8").put("vod", true)
+                .put("duration", index.duration).put("track", track).put("tracks", tracks).toString(),
+        )
+    }
+
+    /** `/fixhls/<session>/index.m3u8` and `/fixhls/<session>/<n>.ts`. */
+    private fun handleVodFile(id: String, name: String, fixer: AudioFixer): Response {
+        val session = fixer.current?.takeIf { it.id == id }?.session
+            ?: return errorResponse(Response.Status.NOT_FOUND, "conversion has ended")
+        if (name == "index.m3u8") {
+            return newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", session.playlist())
+        }
+        val file = name.removeSuffix(".ts").toIntOrNull()?.let { session.segment(it) }
+            ?: return errorResponse(Response.Status.NOT_FOUND, "segment not available")
+        return newFixedLengthResponse(Response.Status.OK, "video/mp2t", FileInputStream(file), file.length())
+    }
+
     /** Serves the live HLS playlist/segments produced by the audio fixer. */
     private fun handleFixHls(session: IHTTPSession): Response {
         val fixer = audioFixer
             ?: return addCors(errorResponse(Response.Status.NOT_FOUND, "no conversion session"))
         val name = session.uri.removePrefix("/fixhls/")
+        val parts = name.split('/')
+        if (parts.size == 2) return addCors(handleVodFile(parts[0], parts[1], fixer))
         if (name.isBlank() || name.contains("..") || name.contains('/')) {
             return addCors(errorResponse(Response.Status.FORBIDDEN, "Access denied"))
         }
@@ -230,6 +303,14 @@ class HttpFileServer(
 
     // region: raw file streaming with HTTP Range support
 
+    /** A film can be one single long request, so reading it also counts as activity. */
+    private fun fileStream(file: File) = object : FileInputStream(file) {
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            onRequest()
+            return super.read(b, off, len)
+        }
+    }
+
     private fun handleRaw(session: IHTTPSession): Response {
         val relPath = session.parameters["path"]?.firstOrNull().orEmpty()
         val file = resolveSafe(relPath)
@@ -249,7 +330,7 @@ class HttpFileServer(
         if (rangeHeader == null || !rangeHeader.startsWith("bytes=")) {
             ServerState.log("Stream: ${file.name}")
             val response = newFixedLengthResponse(
-                Response.Status.OK, mime, FileInputStream(file), fileLength,
+                Response.Status.OK, mime, fileStream(file), fileLength,
             )
             response.addHeader("Accept-Ranges", "bytes")
             if (asAttachment) {
@@ -295,7 +376,7 @@ class HttpFileServer(
 
     /** Returns a stream positioned at [start] that yields at most [length] bytes. */
     private fun boundedStream(file: File, start: Long, length: Long): InputStream {
-        val raw = FileInputStream(file)
+        val raw = fileStream(file)
         var skipped = 0L
         while (skipped < start) {
             val s = raw.skip(start - skipped)

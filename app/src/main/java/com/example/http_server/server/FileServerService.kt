@@ -10,6 +10,8 @@ import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import androidx.core.app.NotificationCompat
 import com.example.http_server.MainActivity
 import com.example.http_server.R
@@ -27,6 +29,8 @@ class FileServerService : Service() {
     private var server: HttpFileServer? = null
     private var audioFixer: AudioFixer? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile private var wakeLock: PowerManager.WakeLock? = null
+    @Volatile private var lastAwake = 0L
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -58,9 +62,15 @@ class FileServerService : Service() {
         }
 
         try {
-            val fixer = AudioFixer(this, ServerState::log)
+            val fixer = AudioFixer(File(applicationInfo.nativeLibraryDir, "libffmpeg.so"), cacheDir, ServerState::log)
             audioFixer = fixer
-            val httpServer = HttpFileServer(port, root, assets, audioFixer = fixer)
+            val thumbs = ThumbnailMaker(
+                this,
+                ffmpeg = File(applicationInfo.nativeLibraryDir, "libffmpeg.so"),
+                logger = ServerState::log,
+            )
+            val httpServer = HttpFileServer(port, root, assets, audioFixer = fixer, thumbnailer = thumbs,
+                onRequest = ::stayAwake)
             httpServer.start(NanoTimeout, false)
             server = httpServer
 
@@ -145,15 +155,31 @@ class FileServerService : Service() {
         }
     }
 
+    /**
+     * Called for every request. With the screen off Android may otherwise put
+     * the CPU to sleep in the middle of a film. Released a few minutes after the
+     * last request, so an idle server does not drain the battery.
+     */
+    @Synchronized
+    private fun stayAwake() {
+        val now = SystemClock.elapsedRealtime()
+        if (lastAwake != 0L && now - lastAwake < 30_000) return
+        lastAwake = now
+        val lock = wakeLock ?: (getSystemService(Context.POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "http_server:stream")
+            .apply { setReferenceCounted(false) }
+            .also { wakeLock = it }
+        lock.acquire(5 * 60_000L)
+    }
+
     private fun acquireWifiLock() {
         val wifiManager = applicationContext
             .getSystemService(Context.WIFI_SERVICE) as WifiManager
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
-        } else {
-            @Suppress("DEPRECATION")
-            WifiManager.WIFI_MODE_FULL_HIGH_PERF
-        }
+        // LOW_LATENCY only works while the screen is on and this app is in front;
+        // HIGH_PERF also works with the phone lying dark next to the TV.
+        // (Android 14+ turns HIGH_PERF into LOW_LATENCY by itself.)
+        @Suppress("DEPRECATION")
+        val mode = WifiManager.WIFI_MODE_FULL_HIGH_PERF
         wifiLock = wifiManager.createWifiLock(mode, "http_server:wifi").apply {
             setReferenceCounted(false)
             acquire()
@@ -163,6 +189,9 @@ class FileServerService : Service() {
     private fun releaseWifiLock() {
         wifiLock?.let { if (it.isHeld) it.release() }
         wifiLock = null
+        wakeLock?.let { if (it.isHeld) it.release() }
+        wakeLock = null
+        lastAwake = 0
     }
 
     override fun onDestroy() {
