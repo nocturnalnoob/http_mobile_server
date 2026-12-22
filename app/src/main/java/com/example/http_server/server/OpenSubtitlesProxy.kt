@@ -66,7 +66,14 @@ class HttpUrlConnectionOpenSubtitlesClient : OpenSubtitlesHttpClient {
 class OpenSubtitlesProxy(
     private val client: OpenSubtitlesHttpClient = HttpUrlConnectionOpenSubtitlesClient(),
     private val logger: (String) -> Unit = {},
+    private val ownKey: () -> String = { "" },
 ) {
+    private val osHeaders
+        get() = mapOf(
+            "Api-Key" to ownKey().ifBlank { OS_API_KEY },
+            "User-Agent" to OS_USER_AGENT,
+        )
+
     fun search(query: String, languages: String): ProxyHttpResponse {
         if (query.isBlank()) {
             return jsonError(400, "Missing query")
@@ -174,10 +181,5 @@ class OpenSubtitlesProxy(
         const val OS_BASE = "https://api.opensubtitles.com/api/v1"
         const val OS_API_KEY = "W5KBCcJTJ4pg4nW8qzgiszqYtQrNHbuI"
         const val OS_USER_AGENT = "StreamDeck v1.0"
-
-        val osHeaders = mapOf(
-            "Api-Key" to OS_API_KEY,
-            "User-Agent" to OS_USER_AGENT,
-        )
     }
 }

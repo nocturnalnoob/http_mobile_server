@@ -2,6 +2,7 @@ package com.example.http_server.server
 
 import java.io.File
 import java.io.InputStream
+import java.util.concurrent.TimeUnit
 
 /**
  * Converts a video's audio track on the fly with the ffmpeg binary bundled as a
@@ -23,7 +24,7 @@ class AudioFixer(
     private val vodDir: File = File(cacheDir, "audiofix-vod")
 
     /** The film being converted. [id] is part of its address, so it is never confused with an earlier one. */
-    class Open(val id: String, val key: String, val index: MediaIndex, val session: HlsSession)
+    class Open(val id: String, val key: String, val source: File, val sound: String, val session: HlsSession)
 
     @Volatile var current: Open? = null
         private set
@@ -47,7 +48,7 @@ class AudioFixer(
         val open = current?.takeIf { it.key == key } ?: run {
             stopHls()
             val id = java.lang.Long.toString(System.currentTimeMillis(), 36)
-            Open(id, key, index, HlsSession(binary, file, index, track, File(vodDir, id), logger))
+            Open(id, key, file, index.audio.getOrNull(track)?.codec ?: "", HlsSession(binary, file, index, track, File(vodDir, id), logger))
                 .also { current = it }
         }
         open.session.prepare(startSeconds)
@@ -56,8 +57,20 @@ class AudioFixer(
 
     private var hlsProcess: Process? = null
 
-    val available: Boolean
-        get() = binary.canExecute()
+    /** Whether ffmpeg really runs here. Being allowed to start it is no proof: a phone can still refuse it. */
+    val available: Boolean by lazy {
+        val code = try {
+            val p = ProcessBuilder(binary.path, "-version")
+                .redirectErrorStream(true).redirectOutput(File("/dev/null")).start()
+            // the TV waits for this answer, so it must come
+            if (p.waitFor(4, TimeUnit.SECONDS)) p.exitValue() else { p.destroyForcibly(); -1 }
+        } catch (e: Exception) {
+            logger("ffmpeg does not start: ${e.message}")
+            return@lazy false
+        }
+        if (code != 0) logger("ffmpeg does not work on this phone (code $code)")
+        code == 0
+    }
 
     private fun baseArgs(input: String, startSeconds: Double, codec: List<String>): MutableList<String> {
         val args = mutableListOf(

@@ -13,10 +13,10 @@ android {
 
     defaultConfig {
         applicationId = "com.example.http_server"
-        minSdk = 24
+        minSdk = 26   // the bundled ffmpeg is built for Android 8
         targetSdk = 36
-        versionCode = 3
-        versionName = "1.2"
+        versionCode = 4
+        versionName = "1.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

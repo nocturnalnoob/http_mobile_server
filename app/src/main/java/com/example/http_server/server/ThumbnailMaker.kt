@@ -26,30 +26,30 @@ class ThumbnailMaker(
 ) {
     private val cacheDir = File(context.cacheDir, "thumbs").apply { mkdirs() }
 
-    // A TV home screen asks for a whole rail at once; decoding is CPU/IO heavy
-    // on a phone, so only two frames are produced at a time.
-    private val gate = Semaphore(2)
-
     /** Returns a cached or freshly made JPEG, or null when no frame could be read. */
     fun thumbnail(video: File, width: Int): File? {
         val w = width.coerceIn(160, 960)
-        val out = File(cacheDir, key(video, w) + ".jpg")
+        val name = key(video, w)
+        val out = File(cacheDir, "$name.jpg")
         if (out.isFile && out.length() > 0) return out
 
-        if (!gate.tryAcquire(20, TimeUnit.SECONDS)) return null
-        try {
+        // the TV and this app's own screen often want the same picture at the same time
+        synchronized(LOCKS[(name.hashCode() and 0xFF) % LOCKS.size]) {
             if (out.isFile && out.length() > 0) return out   // made while we waited
-            val tmp = File(cacheDir, out.name + ".tmp")
-            val ok = fromRetriever(video, w, tmp) || fromFfmpeg(video, w, tmp)
-            if (!ok || !tmp.isFile || tmp.length() == 0L) {
-                tmp.delete()
-                return null
+            if (!GATE.tryAcquire(20, TimeUnit.SECONDS)) return null
+            try {
+                val tmp = File(cacheDir, out.name + ".tmp")
+                val ok = fromRetriever(video, w, tmp) || fromFfmpeg(video, w, tmp)
+                if (!ok || !tmp.isFile || tmp.length() == 0L) {
+                    tmp.delete()
+                    return null
+                }
+                tmp.renameTo(out)
+                trimCache()
+                return out
+            } finally {
+                GATE.release()
             }
-            tmp.renameTo(out)
-            trimCache()
-            return out
-        } finally {
-            gate.release()
         }
     }
 
@@ -123,5 +123,11 @@ class ThumbnailMaker(
             f.delete()
             if (total <= limit * 3 / 4) break
         }
+    }
+
+    private companion object {
+        /** A TV home screen asks for a whole row at once; decoding is heavy work for a phone. */
+        val GATE = Semaphore(2)
+        val LOCKS = Array(16) { Any() }
     }
 }

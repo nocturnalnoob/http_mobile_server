@@ -232,8 +232,10 @@ class HttpFileServer(
 
     /** `/fixhls/<session>/index.m3u8` and `/fixhls/<session>/<n>.ts`. */
     private fun handleVodFile(id: String, name: String, fixer: AudioFixer): Response {
-        val session = fixer.current?.takeIf { it.id == id }?.session
+        val open = fixer.current?.takeIf { it.id == id }
             ?: return errorResponse(Response.Status.NOT_FOUND, "conversion has ended")
+        val session = open.session
+        ServerState.playing(open.source, open.sound)
         if (name == "index.m3u8") {
             return newFixedLengthResponse(Response.Status.OK, "application/vnd.apple.mpegurl", session.playlist())
         }
@@ -317,11 +319,20 @@ class HttpFileServer(
 
     // region: raw file streaming with HTTP Range support
 
-    /** A film can be one single long request, so reading it also counts as activity. */
-    private fun fileStream(file: File) = object : FileInputStream(file) {
+    /**
+     * A film can be one single long request, so reading it also counts as activity.
+     * With [playing] it is shown as the film being watched, once more has been read
+     * than a TV needs just to look at the file.
+     */
+    private fun fileStream(file: File, playing: Boolean) = object : FileInputStream(file) {
+        private var total = 0L
+
         override fun read(b: ByteArray, off: Int, len: Int): Int {
             onRequest()
-            return super.read(b, off, len)
+            val n = super.read(b, off, len)
+            if (n > 0) total += n
+            if (playing && total > 3_000_000) ServerState.playing(file, null)
+            return n
         }
     }
 
@@ -340,11 +351,12 @@ class HttpFileServer(
 
         // Optional explicit download via ?download=1
         val asAttachment = session.parameters["download"]?.firstOrNull() == "1"
+        val film = !asAttachment && MimeTypes.isVideo(file.name)
 
         if (rangeHeader == null || !rangeHeader.startsWith("bytes=")) {
             ServerState.log("Stream: ${file.name}")
             val response = newFixedLengthResponse(
-                Response.Status.OK, mime, fileStream(file), fileLength,
+                Response.Status.OK, mime, fileStream(file, film), fileLength,
             )
             response.addHeader("Accept-Ranges", "bytes")
             if (asAttachment) {
@@ -376,7 +388,7 @@ class HttpFileServer(
         val contentLength = end - start + 1
         ServerState.log("Stream (range): ${file.name} [$start-$end]")
 
-        val stream = boundedStream(file, start, contentLength)
+        val stream = boundedStream(file, start, contentLength, film)
         val response = newFixedLengthResponse(
             Response.Status.PARTIAL_CONTENT, mime, stream, contentLength,
         )
@@ -389,8 +401,8 @@ class HttpFileServer(
     }
 
     /** Returns a stream positioned at [start] that yields at most [length] bytes. */
-    private fun boundedStream(file: File, start: Long, length: Long): InputStream {
-        val raw = fileStream(file)
+    private fun boundedStream(file: File, start: Long, length: Long, playing: Boolean): InputStream {
+        val raw = fileStream(file, playing)
         var skipped = 0L
         while (skipped < start) {
             val s = raw.skip(start - skipped)

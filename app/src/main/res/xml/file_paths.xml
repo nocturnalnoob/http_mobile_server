@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- films can be on the phone, a memory card or a USB drive -->
+    <root-path name="storage" path="storage/" />
+</paths>

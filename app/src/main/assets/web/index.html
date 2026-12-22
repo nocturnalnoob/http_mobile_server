@@ -3,39 +3,26 @@
 <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <meta name="theme-color" content="#0f1115" />
-    <title>File Server</title>
+    <meta name="theme-color" content="#0b0b0f" />
+    <title>HTTP File Server</title>
+    <link rel="icon" href="icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="style.css" />
 </head>
 <body>
     <header class="topbar">
-        <div class="brand">
-            <span class="dot"></span>
-            <h1>File Server</h1>
-        </div>
-        <div class="search">
-            <input id="search" type="search" placeholder="Filter in this folder..." autocomplete="off" />
-        </div>
+        <nav id="breadcrumb" class="breadcrumb" aria-label="Folder"></nav>
+        <input id="search" class="search" type="search" placeholder="Search this folder" aria-label="Search this folder" autocomplete="off" />
     </header>
 
-    <nav id="breadcrumb" class="breadcrumb"></nav>
+    <main id="content"></main>
 
-    <main id="content" class="content">
-        <div class="loading">Loading...</div>
-    </main>
-
-    <div id="viewer" class="viewer hidden">
-        <div class="viewer-backdrop"></div>
-        <div class="viewer-box">
-            <div class="viewer-head">
-                <span id="viewer-title" class="viewer-title"></span>
-                <div class="viewer-actions">
-                    <a id="viewer-download" class="btn" href="#" download>Download</a>
-                    <button id="viewer-close" class="btn btn-ghost" aria-label="Close">Close</button>
-                </div>
-            </div>
-            <div id="viewer-body" class="viewer-body"></div>
+    <div id="viewer" class="viewer hidden" role="dialog" aria-modal="true" aria-labelledby="viewer-title">
+        <div class="viewer-head">
+            <span id="viewer-title" class="viewer-title"></span>
+            <a id="viewer-download" class="btn" href="#" download>Download</a>
+            <button id="viewer-close" class="btn">Close</button>
         </div>
+        <div id="viewer-body" class="viewer-body"></div>
     </div>
 
     <script src="app.js"></script>

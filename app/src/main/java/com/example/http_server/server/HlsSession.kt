@@ -181,14 +181,21 @@ class HlsSession(
                 } catch (e: Exception) {
                     if (!stopped) logger("Convert failed: ${e.message}")
                 } finally {
+                    val early = !stopped && writing < minOf(until, count)
+                    // 128+n means ended by signal n
+                    if (early) logger("Convert stopped early at ${starts[writing].toInt()}s (code ${exitCode()})")
                     process?.destroyForcibly()
                     lock.withLock {
                         finished = true
-                        if (!stopped && writing < minOf(until, count)) failed = true
+                        if (early) failed = true
                         changed.signalAll()
                     }
                 }
             }
+        }
+
+        private fun exitCode(): Int? = process?.let {
+            if (it.waitFor(1, TimeUnit.SECONDS)) it.exitValue() else null
         }
 
         private fun command(): List<String> {

@@ -52,6 +52,7 @@ object MimeTypes {
         "htm" to "text/html; charset=utf-8",
         "css" to "text/css; charset=utf-8",
         "js" to "application/javascript; charset=utf-8",
+        "woff2" to "font/woff2",
         // Archives
         "zip" to "application/zip",
         "rar" to "application/vnd.rar",
