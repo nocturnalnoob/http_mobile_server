@@ -200,7 +200,8 @@ class HttpFileServer(
         val track = session.parameters["a"]?.firstOrNull()?.toIntOrNull()?.takeIf { it in index.audio.indices }
             ?: index.mainTrack
         if (session.parameters["auto"]?.firstOrNull() == "1" && !index.needsConversion) {
-            return jsonResponse(JSONObject().put("direct", true).toString())
+            return jsonResponse(JSONObject().put("direct", true)
+                .put("keyframes", jumps(index.keyframes.map { ((it - 0.02) * 1000).toLong().coerceAtLeast(0) })).toString())
         }
         // without a keyframe index the film cannot be cut at known times
         if (index.keyframes.size < 2) return jsonResponse(JSONObject().put("live", true).put("duration", index.duration).toString())
@@ -212,8 +213,21 @@ class HttpFileServer(
         }
         return jsonResponse(
             JSONObject().put("playlist", "/fixhls/${open.id}/index.m3u8").put("vod", true)
-                .put("duration", index.duration).put("track", track).put("tracks", tracks).toString(),
+                .put("duration", index.duration).put("track", track).put("tracks", tracks)
+                .put("keyframes", jumps(open.session.jumpPoints())).toString(),
         )
+    }
+
+    /**
+     * The places (seconds) a TV can jump to. Samsung's player always moves on to the
+     * next keyframe, up to 10 s too far, so the TV app asks for the nearest itself.
+     */
+    private fun jumps(ms: List<Long>) = JSONArray().apply {
+        var last = -1000L
+        for (t in ms) if (t - last >= 1000) {
+            put(t / 1000.0)
+            last = t
+        }
     }
 
     /** `/fixhls/<session>/index.m3u8` and `/fixhls/<session>/<n>.ts`. */

@@ -30,14 +30,22 @@ class HlsSessionTest(private val film: File?) {
     private val log = java.util.Collections.synchronizedList(mutableListOf<String>())
     private lateinit var index: MediaIndex
     private lateinit var session: HlsSession
+    private val crashes = java.util.Collections.synchronizedList(mutableListOf<Throwable>())
 
     @Before fun open() {
+        // an exception nobody catches is only printed here, but closes the app on a phone
+        Thread.setDefaultUncaughtExceptionHandler { _, e -> crashes += e }
         assumeTrue(film?.exists() == true && ffmpeg.canExecute())
         index = MediaIndex.read(film!!, ffmpeg)!!
         session = HlsSession(ffmpeg, film, index, 0, dir) { log += it }
     }
 
-    @After fun close() { if (::session.isInitialized) session.close() }
+    @After fun close() {
+        if (::session.isInitialized) session.close()
+        Thread.sleep(150)
+        Thread.setDefaultUncaughtExceptionHandler(null)
+        assertEquals("would crash the phone app", emptyList<Throwable>(), crashes.toList())
+    }
 
     private fun probe(vararg args: String): String =
         ProcessBuilder(listOf("ffprobe", "-v", "error") + args).redirectErrorStream(true).start()
@@ -48,7 +56,7 @@ class HlsSessionTest(private val film: File?) {
         probe("-select_streams", stream, "-show_entries", "packet=pts_time", "-of", "csv=p=0", f.path)
             .lines().mapNotNull { it.trim(',', ' ').toDoubleOrNull() }.sorted()
 
-    private fun starts() = log.count { it.startsWith("Convert: ") && " from " in it }
+    private fun starts() = log.toList().count { it.startsWith("Convert: ") && " from " in it }
 
     @Test fun readsTheFilmIndex() {
         val real = probe("-show_entries", "format=duration", "-of", "csv=p=0", film!!.path).trim().toDouble()
@@ -81,6 +89,18 @@ class HlsSessionTest(private val film: File?) {
         assertEquals(index.duration, total, 0.1)
         assertTrue(lines.contains("#EXT-X-ENDLIST"))
         assertEquals(session.starts.size, lines.count { it.endsWith(".ts") })
+    }
+
+    /** One millisecond off and the TV lands a whole segment away. */
+    @Test fun jumpPointsMatchThePlaylistToTheMillisecond() {
+        var at = 0L
+        val listed = session.playlist().lines().filter { it.startsWith("#EXTINF:") }.map {
+            at.also { _ -> at += it.substring(8).trimEnd(',').replace(".", "").toLong() }
+        }
+        val points = session.jumpPoints()
+        assertEquals(index.keyframes.size, points.size)
+        assertTrue("every segment start can be asked for", points.containsAll(listed))
+        assertEquals(points.sorted(), points)
     }
 
     @Test fun segmentsJoinWithoutGapsAndKeepFilmTime() {
@@ -131,6 +151,26 @@ class HlsSessionTest(private val film: File?) {
         assertNotNull(session.segment(n))
         assertEquals("$log", 2, starts())          // resume point + opening, no restarts
         assertEquals(session.starts[1], times(session.segment(1)!!, "v").first(), 0.1)
+    }
+
+    /**
+     * When the viewer jumps, the TV drops the request it was waiting for, but the
+     * server cannot see that. The old request must not take the converter back.
+     */
+    @Test fun anOldRequestDoesNotFightTheNewOne() {
+        val count = session.starts.size
+        val asked = listOf(3, count / 2, count - 4, 5, count / 3)
+        val results = java.util.concurrent.ConcurrentHashMap<Int, Boolean>()
+        val threads = asked.map { n ->
+            Thread { results[n] = session.segment(n) != null }.also { it.start(); Thread.sleep(40) }
+        }
+        val began = System.nanoTime()
+        threads.last().join(8_000)
+        val ms = (System.nanoTime() - began) / 1_000_000
+        assertEquals("newest request answered (after $ms ms, ${starts()} starts)", true, results[asked.last()])
+        assertTrue("one start per jump, not ${starts()}", starts() <= asked.size)
+        threads.forEach { it.join(1_000) }
+        assertTrue("old requests do not hang around", threads.none { it.isAlive })
     }
 
     @Test fun choosesWhenToConvert() {

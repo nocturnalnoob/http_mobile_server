@@ -43,6 +43,7 @@ class HlsSession(
     private var opening: Run? = null
     private var wanted = 0
     private var lastRequest = System.nanoTime()
+    private var newest = 0L                 // counts requests; only the latest may move the converter
     private var closed = false
 
     init {
@@ -50,23 +51,47 @@ class HlsSession(
         dir.mkdirs()
     }
 
+    /** Start of segment [n] in whole milliseconds, exactly as a player adds it up from the playlist. */
+    private fun listed(n: Int): Long = ((if (n < count) starts[n] else index.duration) * 1000).toLong()
+
     fun playlist(): String = buildString {
-        val lengths = List(count) { (if (it + 1 < count) starts[it + 1] else index.duration) - starts[it] }
+        val lengths = List(count) { listed(it + 1) - listed(it) }
         append("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-PLAYLIST-TYPE:VOD\n")
-        append("#EXT-X-TARGETDURATION:${Math.ceil(lengths.max()).toInt()}\n#EXT-X-MEDIA-SEQUENCE:0\n")
-        lengths.forEachIndexed { n, len -> append(String.format(Locale.US, "#EXTINF:%.3f,\n%d.ts\n", len, n)) }
+        append("#EXT-X-TARGETDURATION:${(lengths.max() + 999) / 1000}\n#EXT-X-MEDIA-SEQUENCE:0\n")
+        lengths.forEachIndexed { n, ms -> append(String.format(Locale.US, "#EXTINF:%.3f,\n%d.ts\n", ms / 1000.0, n)) }
         append("#EXT-X-ENDLIST\n")
+    }
+
+    /**
+     * The positions (ms) to ask a TV for. Samsung's player goes to the next keyframe
+     * at or after the position, by the playlist's clock: a segment's listed start
+     * lands on it at once, 1 ms more skips it, 1 ms less loads the segment before.
+     */
+    fun jumpPoints(): List<Long> {
+        val exact = List(count) { listed(it) }
+        val inside = index.keyframes.filter { t -> starts.none { it == t } }.map { (it * 1000).toLong() - 1 }
+        return (exact + inside).sorted()
     }
 
     fun segmentAt(seconds: Double): Int = starts.indexOfLast { it <= seconds + 0.01 }.coerceAtLeast(0)
 
     /** Begins converting at [seconds] so the first segments are ready when the TV asks. */
-    fun prepare(seconds: Double) = lock.withLock { want(segmentAt(seconds)) }
+    fun prepare(seconds: Double) = lock.withLock {
+        newest++
+        want(segmentAt(seconds))
+    }
 
-    /** Returns segment [n], waiting for it to be converted if necessary. */
+    /**
+     * Returns segment [n], waiting for it to be converted if necessary.
+     *
+     * Null if the viewer has jumped elsewhere in the meantime. The TV drops its
+     * old request when that happens, but nothing tells us; an old request that
+     * kept waiting would pull the converter back and stop the new one for good.
+     */
     fun segment(n: Int): File? {
         if (n !in 0 until count) return null
         lock.withLock {
+            val mine = ++newest
             val aside = opensFilm(n)
             if (aside) startOpening(n) else want(n)
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(WAIT_SECONDS)
@@ -74,9 +99,11 @@ class HlsSession(
                 val left = deadline - System.nanoTime()
                 val maker = if (aside) opening else run
                 if (closed || left <= 0 || maker?.failed == true) return null
+                if (maker?.covers(n) != true) {
+                    if (mine != newest) return null
+                    if (aside) startOpening(n) else want(n)
+                }
                 changed.awaitNanos(left)
-                // another request may have moved the converter elsewhere meanwhile
-                if (!ready[n] && maker?.covers(n) != true && maker?.failed != true) want(n)
             }
             return file(n)
         }
@@ -143,7 +170,11 @@ class HlsSession(
                     val p = ProcessBuilder(command()).start()
                     lock.withLock { process = p; if (stopped) p.destroyForcibly() }
                     thread(isDaemon = true) {
-                        p.errorStream.bufferedReader().forEachLine { if (!stopped) logger("ffmpeg: $it") }
+                        try {
+                            p.errorStream.bufferedReader().forEachLine { if (!stopped) logger("ffmpeg: $it") }
+                        } catch (_: java.io.IOException) {
+                            // stopping ffmpeg closes its output; uncaught, this would end the app
+                        }
                     }
                     logger("Convert: ${source.name} from ${starts[first].toInt()}s")
                     p.inputStream.buffered(256 * 1024).use { cut(it, began) }

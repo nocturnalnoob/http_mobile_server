@@ -85,8 +85,12 @@ class AudioFixer(
 
     private fun drainStderr(process: Process) {
         Thread {
-            process.errorStream.bufferedReader().useLines { lines ->
-                lines.forEach { logger("ffmpeg: $it") }
+            try {
+                process.errorStream.bufferedReader().useLines { lines ->
+                    lines.forEach { logger("ffmpeg: $it") }
+                }
+            } catch (_: java.io.IOException) {
+                // stopping ffmpeg closes its output; uncaught, this would end the app
             }
         }.apply { isDaemon = true }.start()
         Thread {
